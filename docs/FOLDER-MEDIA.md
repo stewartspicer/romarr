@@ -62,7 +62,9 @@ does not wait: the cover appears the next time the page loads.
 
 - one game at a time, with a pause between lookups, and at most 500 waiting;
 - the answer is saved in ROMarr's state file, found or not, so a restart
-  does not ask again; a miss is retried after 14 days;
+  does not ask again; a miss is retried after 14 days, or straight away
+  when the name ROMarr would search for changes (a renamed file, or better
+  title cleaning in a newer ROMarr);
 - nothing is written into your ROM folders. To save art where a frontend
   reads it, run **Scrape media**.
 

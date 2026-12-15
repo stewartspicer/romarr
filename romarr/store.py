@@ -1247,21 +1247,26 @@ class Store:
             table[key] = row
         self.save()
 
-    def cover_lookup_checked(self, platform: str, game: str) -> float:
-        """When a provider was last asked for this game's cover, or 0.
+    def cover_lookup(self, platform: str, game: str) -> dict:
+        """When a provider was last asked for this game's cover, and with what.
 
+        `{"checked": <unix time>, "term": <search term>}`, or `{}` when never.
         Kept apart from `game_meta`, which holds only what a provider found,
         so a miss is remembered across restarts without inventing an identity.
+        A bare number from an earlier build reads as a check with no term.
         """
         with self._lock:
-            return float((self.settings.get("cover_lookups") or {})
-                         .get(self._meta_key(platform, game)) or 0)
+            row = (self.settings.get("cover_lookups") or {}).get(self._meta_key(platform, game))
+        if isinstance(row, (int, float)):
+            return {"checked": float(row), "term": ""}
+        return dict(row) if isinstance(row, dict) else {}
 
-    def set_cover_lookup_checked(self, platform: str, game: str, when: float) -> None:
-        """Remember that a provider was asked for this game's cover at `when`."""
+    def set_cover_lookup(self, platform: str, game: str, when: float, term: str) -> None:
+        """Remember that a provider was asked for this game's cover, and by what term."""
         with self._lock:
             table = self.settings.setdefault("cover_lookups", {})
-            table[self._meta_key(platform, game)] = round(float(when), 1)
+            table[self._meta_key(platform, game)] = {"checked": round(float(when), 1),
+                                                     "term": str(term or "")}
         self.save()
 
     def game_meta(self, platform: str, game: str) -> dict:

@@ -203,3 +203,93 @@ def test_cover_endpoint_serves_art_by_key_only_and_needs_auth(tmp_path, lib):
                     assert client.get(url, params={"key": bad}, timeout=4).status_code == 404
         finally:
             server.shutdown()
+
+
+# -- provider lookups ----------------------------------------------------------
+
+class FakeMetadata:
+    """A metadata provider that knows one title and records what it was asked."""
+
+    def __init__(self, known):
+        self.known = known
+        self.asked = []
+
+    def can_identify(self):
+        return True
+
+    def identify(self, *, filename="", platform="", verification=None):
+        from romarr.metadata import GameInfo, clean_title
+        term = clean_title(filename)
+        self.asked.append((term, platform))
+        if term in self.known:
+            return GameInfo(title=term, cover_url=self.known[term])
+        return GameInfo()
+
+
+@pytest.mark.parametrize(("name", "file_name", "path", "expected"), [
+    ("Forza Horizon 2 - Xbox 360 (2014) [JTAG-RGH]", "default.xex",
+     "/r/xbox360/Forza Horizon 2 - Xbox 360 (2014) [JTAG-RGH]/default.xex",
+     "Forza Horizon 2 (2014) [JTAG-RGH].dir"),
+    ("Sonic the Hedgehog", "Sonic the Hedgehog.iso", "/r/xbox360/Sonic the Hedgehog.iso",
+     "Sonic the Hedgehog.iso"),
+    ("Xbox 360 Arcade Pack", "a.iso", "/r/xbox360/Xbox 360 Arcade Pack/a.iso",
+     "Xbox 360 Arcade Pack.dir"),
+])
+def test_lookup_filename_drops_a_trailing_platform_name_only(name, file_name, path, expected):
+    assert folder_covers.lookup_filename(name, file_name, path, "xbox360") == expected
+
+
+def test_lookup_queue_is_bounded_and_deduplicated():
+    gate = threading.Event()
+    seen = []
+    worker = folder_covers.CoverLookup(lambda job: (gate.wait(2), seen.append(job["n"])),
+                                       pause=0, max_pending=2)
+    assert worker.request("a", {"n": "a"})
+    folder_covers.time.sleep(0.05)        # "a" is now running
+    assert not worker.request("a", {"n": "a"})
+    assert worker.request("b", {"n": "b"}) and worker.request("c", {"n": "c"})
+    assert not worker.request("d", {"n": "d"})
+    gate.set()
+    assert worker.wait(3)
+    assert seen == ["a", "b", "c"]
+
+
+def test_missing_cover_is_looked_up_once_and_stored_durably(tmp_path, lib):
+    sonic = write(lib / "xbox360" / "Sonic the Hedgehog.iso")
+    forza = write(lib / "xbox360" / "Forza Horizon 2 - Xbox 360 (2014)" / "default.iso")
+    unknown = write(lib / "xbox360" / "Nobody Knows.iso")
+    games = [Game(str(p), n, platform="xbox360", source="Folder", library_id="folder",
+                  file_name=p.name, local_path=str(p))
+             for p, n in ((sonic, "Sonic the Hedgehog"),
+                          (forza, "Forza Horizon 2 - Xbox 360 (2014)"),
+                          (unknown, "Nobody Knows"))]
+    service = make_service(tmp_path, lib, games)
+    service.metadata = FakeMetadata({"Sonic the Hedgehog": "https://img/sonic.jpg",
+                                     "Forza Horizon 2": "https://img/forza.jpg"})
+    first = {r["name"]: r["cover"] for r in service.library_view(limit=10)["items"]}
+    assert set(first.values()) == {""}           # the page never waits
+    assert service._cover_lookups.wait(5)
+    second = {r["name"]: r["cover"] for r in service.library_view(limit=10)["items"]}
+    assert second == {"Sonic the Hedgehog": "https://img/sonic.jpg",
+                      "Forza Horizon 2 - Xbox 360 (2014)": "https://img/forza.jpg",
+                      "Nobody Knows": ""}
+    asked = [term for term, _ in service.metadata.asked]
+    assert sorted(asked) == ["Forza Horizon 2", "Nobody Knows", "Sonic the Hedgehog"]
+
+    # A restart reads the same state file: no provider is asked again,
+    # neither for the hits nor for the miss.
+    again = make_service(tmp_path, lib, games)
+    again.metadata = FakeMetadata({})
+    third = {r["name"]: r["cover"] for r in again.library_view(limit=10)["items"]}
+    assert third == second
+    assert again.metadata.asked == []
+
+
+def test_art_on_disk_wins_and_skips_the_provider(tmp_path, lib):
+    rom = write(lib / "snes" / "Art.sfc")
+    write(lib / "snes" / "images" / "Art-thumb.png", PNG)
+    service = make_service(tmp_path, lib, [folder_game(rom)])
+    service.metadata = FakeMetadata({"Art": "https://img/art.jpg"})
+    [row] = service.library_view(limit=10)["items"]
+    assert row["cover"].startswith("/api/v1/library/cover?key=")
+    assert service.metadata.asked == []

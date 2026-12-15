@@ -1247,6 +1247,23 @@ class Store:
             table[key] = row
         self.save()
 
+    def cover_lookup_checked(self, platform: str, game: str) -> float:
+        """When a provider was last asked for this game's cover, or 0.
+
+        Kept apart from `game_meta`, which holds only what a provider found,
+        so a miss is remembered across restarts without inventing an identity.
+        """
+        with self._lock:
+            return float((self.settings.get("cover_lookups") or {})
+                         .get(self._meta_key(platform, game)) or 0)
+
+    def set_cover_lookup_checked(self, platform: str, game: str, when: float) -> None:
+        """Remember that a provider was asked for this game's cover at `when`."""
+        with self._lock:
+            table = self.settings.setdefault("cover_lookups", {})
+            table[self._meta_key(platform, game)] = round(float(when), 1)
+        self.save()
+
     def game_meta(self, platform: str, game: str) -> dict:
         with self._lock:
             return dict((self.settings.get("game_meta") or {})

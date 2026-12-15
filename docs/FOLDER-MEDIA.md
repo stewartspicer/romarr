@@ -61,10 +61,19 @@ name such as ` - Xbox 360` is dropped before searching. The Library page
 does not wait: the cover appears the next time the page loads.
 
 - one game at a time, with a pause between lookups, and at most 500 waiting;
-- the answer is saved in ROMarr's state file, found or not, so a restart
-  does not ask again; a miss is retried after 14 days, or straight away
-  when the name ROMarr would search for changes (a renamed file, or better
-  title cleaning in a newer ROMarr);
+- at most 2,000 lookups a day, so browsing a big library cannot spend the
+  provider allowance that identifying new imports relies on;
+- when a provider is down, refuses the key, or says its quota is spent,
+  nothing is remembered about the game: lookups pause (ten minutes, or until
+  the next UTC day for a spent quota) and the game is asked about again later;
+- lookups wait while a **Scrape media** run is going, and never overlap with
+  identifying a new import;
+- a cover found is saved in ROMarr's state file, so a restart does not ask
+  again. A "no cover" answer is saved too, and retried after 14 days, or
+  straight away when the name ROMarr would search for changes (a renamed
+  file, or better title cleaning in a newer ROMarr);
+- a game folder is looked up by its folder name, never by a launch file such
+  as `default.xex`, which many games share;
 - nothing is written into your ROM folders. To save art where a frontend
   reads it, run **Scrape media**.
 

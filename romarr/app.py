@@ -2022,8 +2022,10 @@ class ROMarr:
 
         Art scraped to disk wins, served by `/api/v1/library/cover` under an
         opaque key with its modification time as a cache buster. Failing that,
-        the cover URL a metadata provider gave when the game was identified
-        at import, already stored, so nothing is looked up here.
+        the cover URL a metadata provider gave, stored when the game was
+        identified at import, by Scrape media or by an earlier background
+        lookup. Failing that too, a background lookup is queued and "" is
+        returned: the page never waits on a provider.
         """
         if self._folder_cover_roots(game) is None:
             return ""
@@ -2035,10 +2037,64 @@ class ROMarr:
                 version = 0
             return (f"/api/v1/library/cover?key={folder_covers.cover_key(game.id)}"
                     f"&v={version}")
+        slug = self._slug_of(game).casefold()
         stem = Path(game.file_name or game.local_path).stem
-        identity = self._stored_identity(self._slug_of(game).casefold(), stem, game.name)
+        identity = self._stored_identity(slug, stem, game.name)
         url = str(identity.get("cover_url") or "")
-        return url if url.startswith(("https://", "http://")) else ""
+        if url.startswith(("https://", "http://")):
+            return url
+        self._request_cover_lookup(game, slug)
+        return ""
+
+    #: How long a provider's "not found" stands before the game is asked
+    #: about again (a provider's catalogue grows; a renamed file is a new key).
+    COVER_LOOKUP_RETRY = 14 * 86400
+
+    def _request_cover_lookup(self, game, slug: str) -> None:
+        """Queue a background provider lookup for a folder game with no cover.
+
+        Skipped with no identifying provider, and for a game asked about
+        within `COVER_LOOKUP_RETRY`. The answer is stored by `_cover_lookup`
+        and shows on the next page load.
+        """
+        with self._metadata_lock:
+            metadata = self.metadata
+        if metadata is None or not metadata.can_identify():
+            return
+        if self.store.cover_lookup_checked(slug, game.name) > time.time() - self.COVER_LOOKUP_RETRY:
+            return
+        filename = folder_covers.lookup_filename(game.name, game.file_name,
+                                                 game.local_path, slug)
+        if not filename:
+            return
+        with self._lock:
+            worker = getattr(self, "_cover_lookups", None)
+            if worker is None:
+                worker = self._cover_lookups = folder_covers.CoverLookup(self._cover_lookup)
+        worker.request(f"{slug}/{game.name.casefold()}",
+                       {"platform": slug, "name": game.name, "filename": filename,
+                        "stem": Path(game.file_name or game.local_path).stem})
+
+    def _cover_lookup(self, job: dict) -> None:
+        """Ask the metadata provider about one game; store the answer durably.
+
+        A hit is stored as the game's identity (what an import or Scrape media
+        would store), under its file stem and its title, so the cover survives
+        restarts and Scrape media reuses it without a second lookup. Found or
+        not, the time is recorded so the provider is not asked again soon.
+        """
+        with self._metadata_lock:
+            metadata = self.metadata
+        if metadata is None:
+            return
+        platform, name = job["platform"], job["name"]
+        info = metadata.identify(filename=job["filename"], platform=platform)
+        if info.found and info.cover_url:
+            identity = _identity_row(info)
+            for key in dict.fromkeys((job.get("stem") or name, name)):
+                if not self._stored_identity(platform, key):
+                    self.store.set_game_identity(platform, key, identity)
+        self.store.set_cover_lookup_checked(platform, name, time.time())
 
     def folder_cover(self, key: str) -> tuple[bytes, str] | None:
         """The image bytes and content type for a cover key, or None.

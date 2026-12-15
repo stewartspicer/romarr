@@ -2071,9 +2071,13 @@ class ROMarr:
             worker = getattr(self, "_cover_lookups", None)
             if worker is None:
                 worker = self._cover_lookups = folder_covers.CoverLookup(self._cover_lookup)
+        # A loose ROM is also keyed by its file stem, as imports key it. A game
+        # folder's launch file is often a content id (`4D5307E6`), which names
+        # nothing, so the folder's title is the only key.
+        stem = Path(game.local_path).stem
         worker.request(f"{slug}/{game.name.casefold()}",
                        {"platform": slug, "name": game.name, "filename": filename,
-                        "stem": Path(game.file_name or game.local_path).stem})
+                        "stem": stem if stem == game.name else game.name})
 
     def _cover_lookup(self, job: dict) -> None:
         """Ask the metadata provider about one game; store the answer durably.

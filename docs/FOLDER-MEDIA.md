@@ -51,7 +51,9 @@ to do so:
    folder** when that is set).
 
 A game folder (`psx/Some Game/Some Game.cue`) is matched by its folder name
-as well as its launch file. When nothing is on disk, the cover a provider
+as well as its launch file. Folder listings are cached briefly, so art that a
+scrape or another tool saves shows on the Library page within about ten
+seconds. When nothing is on disk, the cover a provider
 gave when the game was identified (at import, by **Scrape media**, or by an
 earlier lookup) is used instead.
 
@@ -61,26 +63,17 @@ name such as ` - Xbox 360` is dropped before searching. The Library page
 does not wait: the cover appears the next time the page loads.
 
 - one game at a time, with a pause between lookups, and at most 500 waiting;
-- at most 2,000 lookups a day, so browsing a big library cannot spend the
-  provider allowance that identifying new imports relies on;
-- when a provider is down, refuses the key, or says its quota is spent,
-  nothing is remembered about the game: lookups pause (ten minutes, or until
-  the next UTC day for a spent quota) and the game is asked about again later;
-- lookups wait while a **Scrape media** run is going, and never overlap with
-  identifying a new import;
 - a cover found is saved in ROMarr's state file, so a restart does not ask
   again. A "no cover" answer is saved too, and retried after 14 days, or
   straight away when the name ROMarr would search for changes (a renamed
   file, or better title cleaning in a newer ROMarr);
-- a game folder is looked up by its folder name, never by a launch file such
-  as `default.xex`, which many games share;
 - nothing is written into your ROM folders. To save art where a frontend
   reads it, run **Scrape media**.
 
 Art is served only from inside the library path or its media folder, only
 as PNG, JPEG, GIF or WebP no larger than 10 MB, and only by a key that names
-a game ROMarr already lists. A `gamelist.xml` entry that points outside the
-library (`../../…` or an absolute path elsewhere) is ignored.
+a game ROMarr already lists. Artwork entries in `gamelist.xml` must be relative to the folder holding
+the list. Absolute paths and parent-directory references are ignored.
 
 ## What is never touched
 

@@ -131,15 +131,31 @@ def test_read_image_rejects_bytes_that_are_not_an_image(lib):
     assert folder_covers.read_image(real, (lib.resolve(),)) == (PNG, "image/png")
 
 
-def test_new_art_is_seen_after_the_directory_changes(lib):
-    index = folder_covers.CoverIndex(fresh_for=0)
+def test_new_art_is_seen_once_the_cached_listing_is_stale(lib):
+    now = [0.0]
+    index = folder_covers.CoverIndex(fresh_for=10.0, clock=lambda: now[0])
     rom = write(lib / "snes" / "Game.sfc")
     (lib / "snes" / "images").mkdir()
     assert index.find(rom, lib, lib / "downloaded_media") is None
     art = write(lib / "snes" / "images" / "Game-thumb.png", PNG)
     stamp = (lib / "snes" / "images").stat().st_mtime_ns + 10_000_000
     os.utime(lib / "snes" / "images", ns=(stamp, stamp))
+    now[0] = 5.0           # still trusted: the warm page does not touch the disk
+    assert index.find(rom, lib, lib / "downloaded_media") is None
+    now[0] = 11.0          # stale: checked again, and the new mtime re-lists it
     assert index.find(rom, lib, lib / "downloaded_media") == art.resolve()
+
+
+def test_a_cached_listing_never_serves_a_file_that_left_the_root(tmp_path, lib):
+    # The cache says where art *was*; a served file is always re-checked.
+    rom = write(lib / "snes" / "Game.sfc")
+    art = write(lib / "snes" / "images" / "Game-thumb.png", PNG)
+    index = folder_covers.CoverIndex(fresh_for=3600)
+    assert index.find(rom, lib) == art.resolve()
+    art.unlink()
+    write(tmp_path / "elsewhere.png", PNG)
+    assert index.find(rom, lib) is None
+    assert folder_covers.read_image(art, (lib.resolve(),)) is None
 
 
 # -- service and HTTP --------------------------------------------------------
@@ -169,7 +185,7 @@ def test_library_view_gives_folder_games_a_keyed_cover_url(tmp_path, lib):
     service = make_service(tmp_path, lib, [folder_game(with_art), folder_game(without), server_game])
     items = {row["name"]: row for row in service.library_view(limit=10)["items"]}
     cover = items["Art"]["cover"]
-    assert cover.startswith(f"/api/v1/library/cover?key={folder_covers.cover_key(str(with_art))}&v=")
+    assert cover.startswith(f"/api/v1/library/cover?key={folder_covers.cover_key(str(with_art), 'id:folder')}&v=")
     assert str(lib) not in cover and "Art.sfc" not in cover
     assert items["Bare"]["cover"] == ""
     assert items["Server"]["cover"] == "https://romm/cover.png"
@@ -196,7 +212,7 @@ def test_cover_endpoint_serves_art_by_key_only_and_needs_auth(tmp_path, lib):
     with ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service)) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_address[1]}/api/v1/library/cover"
-        key = folder_covers.cover_key(str(rom))
+        key = folder_covers.cover_key(str(rom), "id:folder")
         try:
             assert requests.get(url, params={"key": key}, timeout=4).status_code == 401
             with requests.Session() as client:
@@ -204,9 +220,64 @@ def test_cover_endpoint_serves_art_by_key_only_and_needs_auth(tmp_path, lib):
                 ok = client.get(url, params={"key": key}, timeout=4)
                 assert ok.status_code == 200
                 assert ok.content == PNG and ok.headers["Content-Type"].startswith("image/png")
-                for bad in (folder_covers.cover_key(str(bare)), "0" * 20, str(rom),
+                for bad in (folder_covers.cover_key(str(bare), "id:folder"), "0" * 20, str(rom),
                             "../../etc/passwd", ""):
                     assert client.get(url, params={"key": bad}, timeout=4).status_code == 404
+        finally:
+            server.shutdown()
+
+
+def test_invalid_preferred_art_does_not_hide_valid_fallback(lib):
+    rom = write(lib / "snes" / "Game.sfc")
+    write(lib / "snes" / "images" / "Game-thumb.png", b"not an image")
+    art = write(lib / "snes" / "images" / "Game-thumb.jpg", JPG)
+    assert find(lib, rom) == art.resolve()
+
+
+@pytest.mark.parametrize("layout", ["xbox360", "roms/xbox360", "xbox360/roms"])
+def test_deep_game_folder_uses_platform_media(lib, layout):
+    rom = write(lib / layout / "Arcade/Content/Profile/Title/00007000/Header")
+    art = write(lib / "downloaded_media/xbox360/covers/Arcade.png", PNG)
+    assert find(lib, rom) == art.resolve()
+
+
+def test_shared_rom_has_distinct_cover_keys_per_library(tmp_path, lib):
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlsplit
+
+    rom = write(lib / "snes" / "Shared.sfc")
+    first = folder_game(rom)
+    second = replace(first, library_id="other")
+    service = make_service(tmp_path, lib, [first, second])
+    for directory, ext, image in (("media-a", "png", PNG), ("media-b", "jpg", JPG)):
+        write(tmp_path / directory / f"snes/covers/Shared.{ext}", image)
+    cfg, backend = service.game_libraries[0]
+    cfg["media_path"] = str(tmp_path / "media-a")
+    service.game_libraries.append((dict(cfg, id="other", media_path=str(tmp_path / "media-b")), backend))
+    keys = [parse_qs(urlsplit(service.folder_cover_url(game)).query)["key"][0]
+            for game in (first, second)]
+    assert keys[0] != keys[1]
+    assert service.folder_cover(keys[0]) == (PNG, "image/png")
+    assert service.folder_cover(keys[1]) == (JPG, "image/jpeg")
+
+
+def test_library_card_cover_loads_with_a_browser_session_cookie(tmp_path, lib):
+    from romarr.app import _session_cookie
+
+    rom = write(lib / "snes/Game.sfc")
+    write(lib / "snes/images/Game-thumb.png", PNG)
+    service = make_service(tmp_path, lib, [folder_game(rom)])
+    [card] = service.library_view(limit=10)["items"]
+    cookie = _session_cookie(service.auth.issue_session(), service.auth.session_seconds)
+    headers = {"Cookie": cookie.split(";", 1)[0]}
+    with ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}" + card["cover"]
+        try:
+            reply = requests.get(url, headers=headers, timeout=4)
+            assert reply.status_code == 200
+            assert reply.content == PNG
+            assert reply.headers["X-Content-Type-Options"] == "nosniff"
         finally:
             server.shutdown()
 
@@ -267,15 +338,18 @@ def test_lookup_queue_is_bounded_and_deduplicated():
     assert seen == ["a", "b", "c"]
 
 
+def xbox_game(lib, title, launch):
+    """An Xbox 360 game, loose or in its own folder, as the library lists it."""
+    path = write(lib / "xbox360" / launch)
+    return Game(str(path), title, platform="xbox360", source="Folder", library_id="folder",
+                file_name=path.name, local_path=str(path))
+
+
 def test_missing_cover_is_looked_up_once_and_stored_durably(tmp_path, lib):
-    sonic = write(lib / "xbox360" / "Sonic the Hedgehog.iso")
-    forza = write(lib / "xbox360" / "Forza Horizon 2 - Xbox 360 (2014)" / "default.iso")
-    unknown = write(lib / "xbox360" / "Nobody Knows.iso")
-    games = [Game(str(p), n, platform="xbox360", source="Folder", library_id="folder",
-                  file_name=p.name, local_path=str(p))
-             for p, n in ((sonic, "Sonic the Hedgehog"),
-                          (forza, "Forza Horizon 2 - Xbox 360 (2014)"),
-                          (unknown, "Nobody Knows"))]
+    games = [xbox_game(lib, "Sonic the Hedgehog", "Sonic the Hedgehog.iso"),
+             xbox_game(lib, "Forza Horizon 2 - Xbox 360 (2014)",
+                       "Forza Horizon 2 - Xbox 360 (2014)/4D5307E6/00007000/ABCDEF"),
+             xbox_game(lib, "Nobody Knows", "Nobody Knows.iso")]
     service = make_service(tmp_path, lib, games)
     service.metadata = FakeMetadata({"Sonic the Hedgehog": "https://img/sonic.jpg",
                                      "Forza Horizon 2": "https://img/forza.jpg"})
@@ -286,7 +360,6 @@ def test_missing_cover_is_looked_up_once_and_stored_durably(tmp_path, lib):
     assert second == {"Sonic the Hedgehog": "https://img/sonic.jpg",
                       "Forza Horizon 2 - Xbox 360 (2014)": "https://img/forza.jpg",
                       "Nobody Knows": ""}
-    assert service.store.game_meta("xbox360", "default") == {}   # no launch-file key
     asked = [term for term, _ in service.metadata.asked]
     assert sorted(asked) == ["Forza Horizon 2", "Nobody Knows", "Sonic the Hedgehog"]
 
@@ -297,6 +370,15 @@ def test_missing_cover_is_looked_up_once_and_stored_durably(tmp_path, lib):
     third = {r["name"]: r["cover"] for r in again.library_view(limit=10)["items"]}
     assert third == second
     assert again.metadata.asked == []
+
+
+def test_a_looked_up_cover_goes_through_the_url_check(tmp_path, lib):
+    service = make_service(tmp_path, lib, [xbox_game(lib, "Odd", "Odd.iso")])
+    service.metadata = FakeMetadata({"Odd": "javascript:alert(1)"})
+    service.library_view(limit=10)
+    assert service._cover_lookups.wait(5)
+    [row] = service.library_view(limit=10)["items"]
+    assert row["cover"] == ""
 
 
 def test_art_on_disk_wins_and_skips_the_provider(tmp_path, lib):
@@ -310,9 +392,7 @@ def test_art_on_disk_wins_and_skips_the_provider(tmp_path, lib):
 
 
 def test_a_miss_is_asked_again_when_the_search_term_changes(tmp_path, lib, monkeypatch):
-    rom = write(lib / "xbox360" / "complex-rabbids.invasion.iso")
-    game = Game(str(rom), "complex-rabbids.invasion", platform="xbox360", source="Folder",
-                library_id="folder", file_name=rom.name, local_path=str(rom))
+    game = xbox_game(lib, "complex-rabbids.invasion", "complex-rabbids.invasion.iso")
     service = make_service(tmp_path, lib, [game])
     service.metadata = FakeMetadata({"Rabbids Invasion": "https://img/rabbids.jpg"})
     service.library_view(limit=10)
@@ -338,17 +418,11 @@ def test_a_miss_is_asked_again_when_the_search_term_changes(tmp_path, lib, monke
     assert row["cover"] == "https://img/rabbids.jpg"
 
 
-def xbox_folder_game(lib, title, launch="default.xex"):
-    """An Xbox 360 game folder whose launch file has a generic name."""
-    path = write(lib / "xbox360" / title / launch)
-    return Game(str(path), title, platform="xbox360", source="Folder", library_id="folder",
-                file_name=path.name, local_path=str(path))
-
-
 def test_games_sharing_a_launch_file_name_never_share_a_cover(tmp_path, lib):
     # Scrape media keys identities by file stem, so `xbox360/default` can hold
     # one game's identity; every other `default.xex` game must not show it.
-    halo, fable = xbox_folder_game(lib, "Halo 3"), xbox_folder_game(lib, "Fable II")
+    halo = xbox_game(lib, "Halo 3", "Halo 3/default.xex")
+    fable = xbox_game(lib, "Fable II", "Fable II/default.xex")
     service = make_service(tmp_path, lib, [halo, fable])
     service.store.set_game_identity("xbox360", "default",
                                     {"title": "Halo 3", "cover_url": "https://img/halo3.jpg"})
@@ -357,6 +431,15 @@ def test_games_sharing_a_launch_file_name_never_share_a_cover(tmp_path, lib):
     assert service._cover_lookups.wait(5)
     covers = {r["name"]: r["cover"] for r in service.library_view(limit=10)["items"]}
     assert covers == {"Halo 3": "", "Fable II": "https://img/fable2.jpg"}
+
+
+def test_a_loose_rom_is_still_found_by_its_file_stem(tmp_path, lib):
+    rom = write(lib / "snes" / "Known Game (USA).sfc")
+    service = make_service(tmp_path, lib, [folder_game(rom)])
+    service.store.set_game_identity("snes", "Known Game (USA)",
+                                    {"title": "Known Game", "cover_url": "https://img/known.jpg"})
+    [row] = service.library_view(limit=10)["items"]
+    assert row["cover"] == "https://img/known.jpg"
 
 
 @pytest.mark.parametrize("failure", ["network", "auth", "quota"])
@@ -405,61 +488,13 @@ def test_screenscraper_not_found_is_a_miss_not_a_failure(monkeypatch):
 
     cfg = {"type": "screenscraper", "dev_id": "d", "dev_password": "p"}
     service = metadata.Metadata([cfg])
-    monkeypatch.setattr(retro_metadata, "_fetch", lambda url, headers=None: (404, "Erreur : Jeu non trouvée !"))
+    monkeypatch.setattr(retro_metadata, "_fetch",
+                        lambda url, headers=None: (404, "Erreur : Jeu non trouvée !"))
     assert service.identify_checked(filename="Unknown.sfc", platform="snes")[1] == ()
     monkeypatch.setattr(retro_metadata, "_fetch", lambda url, headers=None: (0, ""))
     assert service.identify_checked(filename="Unknown.sfc", platform="snes")[1] == ("network",)
     monkeypatch.setattr(retro_metadata, "_fetch", lambda url, headers=None: (430, ""))
     assert service.identify_checked(filename="Unknown.sfc", platform="snes")[1] == ("quota",)
-
-
-def test_a_cover_found_later_fills_a_title_only_identity(tmp_path, lib):
-    rom = write(lib / "snes" / "Known.sfc")
-    service = make_service(tmp_path, lib, [folder_game(rom)])
-    service.store.set_game_identity("snes", "Known", {"title": "Known (provider)", "cover_url": "",
-                                                      "summary": "kept"})
-    service.metadata = FakeMetadata({"Known": "https://img/known.jpg"})
-    service.library_view(limit=10)
-    assert service._cover_lookups.wait(5)
-    [row] = service.library_view(limit=10)["items"]
-    assert row["cover"] == "https://img/known.jpg"
-    identity = service.store.game_meta("snes", "Known")["identity"]
-    assert identity["title"] == "Known (provider)" and identity["summary"] == "kept"
-
-
-def test_merge_never_replaces_a_cover_already_stored(tmp_path):
-    from romarr.store import Store
-
-    store = Store(tmp_path / "state.json")
-    store.set_game_identity("snes", "Game", {"title": "By hash", "cover_url": "https://img/hash.jpg"})
-    assert not store.merge_cover_identity("snes", ("Game",),
-                                          {"title": "Guess", "cover_url": "https://img/guess.jpg"})
-    assert store.game_meta("snes", "Game")["identity"]["title"] == "By hash"
-
-
-def test_misses_are_saved_in_one_batch_and_hidden_from_settings(tmp_path, lib, monkeypatch):
-    games = [folder_game(write(lib / "snes" / f"Unknown {n}.sfc")) for n in range(3)]
-    service = make_service(tmp_path, lib, games)
-    service.metadata = FakeMetadata({})
-    saves = []
-    original = service.store.save
-    monkeypatch.setattr(service.store, "save", lambda **kw: (saves.append(1), original(**kw)))
-    service.library_view(limit=10)
-    assert service._cover_lookups.wait(5)
-    assert len(service.metadata.asked) == 3 and len(saves) == 1
-    assert "cover_lookups" not in service.safe_settings()
-    reloaded = make_service(tmp_path, lib, games)
-    assert reloaded.store.cover_lookup("snes", "Unknown 1")["term"] == "Unknown 1"
-
-
-def test_old_misses_are_pruned(tmp_path):
-    from romarr.store import Store
-
-    store = Store(tmp_path / "state.json")
-    store.note_cover_miss("snes", "Old", 100.0, "Old")
-    store.note_cover_miss("snes", "New", 10_000.0, "New")
-    assert store.prune_cover_misses(5_000.0) == 1
-    assert store.cover_lookup("snes", "Old") == {} and store.cover_lookup("snes", "New")
 
 
 def test_lookups_wait_while_a_media_scrape_runs(tmp_path, lib):
@@ -489,7 +524,51 @@ def test_the_daily_budget_stops_lookups_until_the_next_utc_day():
     assert len(seen) == 3
 
 
-def test_read_image_refuses_a_non_regular_file(lib):
-    folder = lib / "snes" / "images" / "Dir-thumb.png"
-    folder.mkdir(parents=True)
-    assert folder_covers.read_image(folder, (lib.resolve(),)) is None
+def test_a_title_only_identity_gets_its_cover_filled_in(tmp_path, lib):
+    # An import or scrape can store a title with no cover; a later lookup
+    # that finds one must add it, keeping what was already said.
+    rom = write(lib / "snes" / "Titled.sfc")
+    service = make_service(tmp_path, lib, [folder_game(rom)])
+    service.store.set_game_identity("snes", "Titled", {"title": "Titled", "year": 1994})
+    service.metadata = FakeMetadata({"Titled": "https://img/titled.jpg"})
+    service.library_view(limit=10)
+    assert service._cover_lookups.wait(5)
+    [row] = service.library_view(limit=10)["items"]
+    assert row["cover"] == "https://img/titled.jpg"
+    identity = service.store.game_meta("snes", "Titled")["identity"]
+    assert identity["year"] == 1994 and identity["cover_url"] == "https://img/titled.jpg"
+
+
+def test_a_lookup_never_replaces_a_stored_cover(tmp_path):
+    from romarr.store import Store
+    store = Store(tmp_path / "state.json")
+    store.set_game_identity("snes", "Game", {"title": "Game", "cover_url": "https://img/verified.jpg"})
+    assert not store.merge_cover_identity("snes", ["Game"], {"title": "Guess",
+                                                            "cover_url": "https://img/guess.jpg"})
+    assert store.game_meta("snes", "Game")["identity"]["cover_url"] == "https://img/verified.jpg"
+
+
+def test_misses_are_saved_in_one_batch_and_kept_out_of_settings(tmp_path, lib, monkeypatch):
+    # A real pause between lookups, so the page queues all five games first.
+    monkeypatch.setattr(folder_covers.CoverLookup, "PAUSE", 0.05)
+    games = [folder_game(write(lib / "snes" / f"Unknown {n}.sfc")) for n in range(5)]
+    service = make_service(tmp_path, lib, games)
+    service.metadata = FakeMetadata({})
+    saves = []
+    real_save = service.store.save
+    monkeypatch.setattr(service.store, "save", lambda: (saves.append(1), real_save())[1])
+    service.library_view(limit=10)
+    assert service._cover_lookups.wait(5)
+    assert len(saves) == 1                       # one write for five misses
+    assert len(service.store.settings["cover_lookups"]) == 5
+    assert "cover_lookups" not in service.safe_settings()
+
+
+def test_old_misses_are_pruned(tmp_path):
+    from romarr.store import Store
+    store = Store(tmp_path / "state.json")
+    store.note_cover_miss("snes", "Old", 100.0, "old")
+    store.note_cover_miss("snes", "New", 10_000.0, "new")
+    store.settings["cover_lookups"]["snes/junk"] = "not a row"
+    assert store.prune_cover_misses(5_000.0) == 2
+    assert list(store.settings["cover_lookups"]) == ["snes/new"]

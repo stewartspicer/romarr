@@ -13,11 +13,11 @@ the frontends read:
   other scrapers that name files their own way.
 * **ES-DE**: `downloaded_media/<system>/covers/<rom>.*`.
 
-When nothing is on disk, `CoverLookup` asks the configured metadata
-provider (IGDB, ScreenScraper, ...) for a cover in the background, one game at
-a time, and the app stores the answer -- found or not -- in the state file, so
-a restart does not ask again. Nothing is written into the ROM folders; the
-Scrape media run is still the way to save art where frontends read it.
+When nothing is on disk, `CoverLookup` asks the configured metadata provider
+(IGDB, ScreenScraper, ...) for a cover in the background, one game at a time,
+and the app keeps the answer in its state file, so a restart does not ask
+again. Nothing is written into the ROM folders; Scrape media is still the
+way to save art where frontends read it.
 
 Path safety: a candidate is served only when it resolves to a regular file
 inside the library root or its media root, has an image extension, is not
@@ -26,16 +26,19 @@ larger than `MAX_IMAGE_BYTES`, and its first bytes are an image. A
 is dropped, not followed. Callers look games up by an opaque key, never by a
 path the client supplies.
 
-Directory listings and gamelists are cached, trusted for a few seconds, then
-revalidated by modification time, and the roots are resolved once rather
-than per game: a page of cards whose folders were read moments ago costs no
-filesystem calls but a `stat` per cover found, which matters on a network
-share.
+Disk reads are cached per directory. A cached folder (its resolved place
+inside the roots and its listing), gamelist and root resolution is trusted
+for `fresh_for` seconds, then checked again in full and re-read when its
+modification time changed. A warm page of 120 cards therefore costs almost
+no filesystem calls, which matters on a network share. Only the cache of
+what is *where* is trusted: an image is served only after its own path is
+resolved, checked against the roots and read through a pinned handle.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -44,9 +47,11 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import scrape_media
+from .file_reports import _PinnedLibrary
+from .libraries import FolderLibrary
 from .platforms import by_slug
 
 log = logging.getLogger(__name__)
@@ -65,13 +70,42 @@ CONTENT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".gif": "image/gif",
                  ".webp": "image/webp"}
 
 
-def cover_key(game_id: str) -> str:
-    """The opaque key a cover URL carries instead of the game's file path."""
-    return hashlib.sha1(str(game_id).encode("utf-8", "surrogatepass")).hexdigest()[:20]
+def cover_key(game_id: str, library_id: str = "") -> str:
+    """The opaque key, scoped to the source library as well as the game."""
+    identity = json.dumps((library_id, str(game_id)), ensure_ascii=True)
+    return hashlib.sha256(identity.encode("ascii")).hexdigest()[:20]
 
 
-def _within(path: Path, roots: tuple[Path, ...]) -> bool:
-    return any(path == root or path.is_relative_to(root) for root in roots)
+def _location(candidate: Path, roots: tuple[Path, ...]) -> tuple[Path, Path] | None:
+    """Return the scoped root and path, checking the lexical boundary first."""
+    try:
+        path = Path(candidate).absolute()
+        if ".." in path.parts or not any(path == root or path.is_relative_to(root)
+                                         for root in roots):
+            return None
+        path = path.resolve(strict=True)
+        for root in roots:
+            if path == root or path.is_relative_to(root):
+                return root, path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _read(location: tuple[Path, Path], cap: int, *, head_only: bool = False):
+    """Read a bounded regular file through the established native filesystem pins."""
+    root, path = location
+    try:
+        with _PinnedLibrary(root) as pinned:
+            with pinned.open(pinned.parent(path.relative_to(root).as_posix())) as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= cap:
+                    return None
+                data = handle.read(16 if head_only else cap + 1)
+                pinned.validate()
+                return (data, info) if len(data) <= cap else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 class _Bounded(OrderedDict):
@@ -97,42 +131,65 @@ class _Bounded(OrderedDict):
 class CoverIndex:
     """Finds the cover image on disk for a folder-library game.
 
-    Thread-safe; one instance serves every folder library. Directory listings
-    and parsed gamelists are trusted for `fresh_for` seconds without touching
-    the disk, then revalidated by modification time, so rendering a page
-    costs almost no filesystem calls once its folders have been read.
+    Thread-safe; one instance serves every folder library. `fresh_for` is
+    how long a cached folder, gamelist or root is trusted before it is
+    checked again (art saved by a scrape shows within that long).
     """
 
     def __init__(self, max_dirs: int = 2048, max_gamelists: int = 256,
-                 fresh_for: float = 10.0):
+                 fresh_for: float = 10.0, clock=time.monotonic):
         self._lock = threading.Lock()
         self._fresh_for = fresh_for
-        # dir -> (read at, mtime_ns, {casefold name: name})
+        self._clock = clock
+        # dir -> (checked at, mtime_ns, {casefold name: name})
         self._dirs = _Bounded(max_dirs)
-        # gamelist path -> (read at, mtime_ns, size, {key: [rel]})
+        # gamelist dir -> (checked at, mtime_ns, size, {key: [rel]})
         self._lists = _Bounded(max_gamelists)
-        # root -> (read at, resolved root or None)
+        # root -> (checked at, resolved root or None)
         self._roots = _Bounded(64)
+
+    def _fresh(self, checked_at: float) -> bool:
+        return self._clock() - checked_at < self._fresh_for
+
+    def _resolved_root(self, root: Path) -> Path | None:
+        """`root` resolved (it must exist), trusted for `fresh_for` seconds."""
+        key = str(root)
+        with self._lock:
+            cached = self._roots.hit(key)
+        if cached is not None and self._fresh(cached[0]):
+            return cached[1]
+        try:
+            resolved = Path(root).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            resolved = None
+        with self._lock:
+            self._roots.put(key, (self._clock(), resolved))
+        return resolved
 
     # -- cached disk reads --------------------------------------------------
 
-    def _names(self, directory: Path) -> dict[str, str]:
+    def _names(self, directory: Path, roots: tuple[Path, ...]) -> dict[str, str]:
         """A directory's entries by case-folded name; empty when it is absent."""
-        key = str(directory)
-        now = time.monotonic()
+        key = (str(directory), roots)
         with self._lock:
             cached = self._dirs.hit(key)
-        if cached is not None and now - cached[0] < self._fresh_for:
+        if cached is not None and self._fresh(cached[0]):
             return cached[2]
+        located = _location(directory, roots)
+        if located is None:
+            with self._lock:
+                self._dirs.put(key, (self._clock(), None, {}))
+            return {}
+        directory = located[1]
         try:
             mtime = directory.stat().st_mtime_ns
         except OSError:
             with self._lock:
-                self._dirs.put(key, (now, None, {}))
+                self._dirs.put(key, (self._clock(), None, {}))
             return {}
         if cached is not None and cached[1] == mtime:
             with self._lock:
-                self._dirs.put(key, (now, mtime, cached[2]))
+                self._dirs.put(key, (self._clock(), mtime, cached[2]))
             return cached[2]
         names: dict[str, str] = {}
         try:
@@ -140,41 +197,43 @@ class CoverIndex:
                 for entry in entries:
                     names.setdefault(entry.name.casefold(), entry.name)
         except OSError:
-            names = {}
+            return {}
         with self._lock:
-            self._dirs.put(key, (now, mtime, names))
+            self._dirs.put(key, (self._clock(), mtime, names))
         return names
 
-    def _gamelist(self, directory: Path) -> dict[str, list[str]]:
+    def _gamelist(self, directory: Path, roots: tuple[Path, ...]) -> dict[str, list[str]]:
         """`directory/gamelist.xml` as {case-folded game path: [art paths]}.
 
-        Both sides are relative to `directory`, normalised. Found with one
-        `stat` (frontends write the name in lower case), never by listing a
-        platform folder that may hold tens of thousands of ROMs. A file that
-        is too big, declares a DOCTYPE or ENTITY, or does not parse gives
-        nothing.
+        Both sides are relative to `directory`, normalised. A file that is too
+        big, declares a DOCTYPE or ENTITY, or does not parse gives nothing.
         """
-        path = directory / "gamelist.xml"
-        key = str(path)
-        now = time.monotonic()
+        names = self._names(directory, roots)
+        actual = names.get("gamelist.xml")
+        if not actual:
+            return {}
+        key = (str(directory), roots)
         with self._lock:
             cached = self._lists.hit(key)
-        if cached is not None and now - cached[0] < self._fresh_for:
+        if cached is not None and self._fresh(cached[0]):
             return cached[3]
+        located = _location(directory / actual, roots)
+        if located is None:
+            return {}
+        path = located[1]
         try:
             st = path.stat()
         except OSError:
-            with self._lock:
-                self._lists.put(key, (now, None, None, {}))
             return {}
         if cached is not None and cached[1:3] == (st.st_mtime_ns, st.st_size):
             with self._lock:
-                self._lists.put(key, (now, *cached[1:]))
+                self._lists.put(key, (self._clock(), *cached[1:]))
             return cached[3]
         art: dict[str, list[str]] = {}
-        if st.st_size <= MAX_GAMELIST_BYTES:
+        raw = _read(located, MAX_GAMELIST_BYTES) if st.st_size <= MAX_GAMELIST_BYTES else None
+        if raw is not None:
             try:
-                root = scrape_media._read_gamelist(path)
+                root = scrape_media.parse_gamelist(raw[0].decode("utf-8", errors="replace"))
             except (OSError, ValueError, ET.ParseError):
                 root = None
             for game in (root.iter("game") if root is not None else ()):
@@ -186,144 +245,120 @@ class CoverIndex:
                 if found:
                     art.setdefault(os.path.normpath(rom).casefold(), found)
         with self._lock:
-            self._lists.put(key, (now, st.st_mtime_ns, st.st_size, art))
+            self._lists.put(key, (self._clock(), st.st_mtime_ns, st.st_size, art))
         return art
-
-    def resolved_roots(self, *roots: Path | None) -> tuple[Path, ...]:
-        """The given roots, resolved, cached like a directory listing."""
-        out = []
-        now = time.monotonic()
-        for root in roots:
-            if root is None:
-                continue
-            key = str(root)
-            with self._lock:
-                cached = self._roots.hit(key)
-            if cached is None or now - cached[0] >= self._fresh_for * 6:
-                try:
-                    resolved = Path(root).resolve()
-                except (OSError, RuntimeError):
-                    resolved = None
-                cached = (now, resolved)
-                with self._lock:
-                    self._roots.put(key, cached)
-            if cached[1] is not None:
-                out.append(cached[1])
-        return tuple(out)
 
     # -- lookup -------------------------------------------------------------
 
-    def _named(self, folder: Path, base: str) -> Path | None:
+    def _named(self, folder: Path, base: str, roots: tuple[Path, ...]):
         """`folder/<base>.<image ext>`, matched without regard to case."""
-        names = self._names(folder)
+        names = self._names(folder, roots)
         for ext in IMAGE_EXTENSIONS:
             actual = names.get(f"{base}{ext}".casefold())
             if actual:
-                return folder / actual
-        return None
+                yield folder / actual
 
-    def candidates(self, launch: Path, library_root: Path, media_root: Path | None):
-        """Every place art for this game could be, best first (unchecked)."""
-        launch = Path(launch)
-        root = Path(library_root)
-        # The launch file, then each folder above it that could be the game
-        # (`psx/Game/disc.cue` is the game `psx/Game`), stopping above the
-        # platform folder and never leaving the library root.
+    def candidates(self, launch: Path, library_root: Path, media_root: Path | None,
+                   roots: tuple[Path, ...]):
+        """Every place art for this game could be, best first."""
+        parts = launch.relative_to(library_root).parts
+        platform_parts = FolderLibrary._under_platforms(parts[:-1])
+        if not platform_parts:
+            return
+        platform = platform_parts[0]
+        platform_depth = 2 if parts[0] == "roms" and len(parts) > 2 else 1
+        system_dir = library_root.joinpath(*parts[:platform_depth])
+        game_depth = platform_depth + 1
+        if parts[platform_depth:game_depth] == ("roms",):
+            game_depth += 1
         entries = [launch]
-        for parent in launch.parents:
-            if (len(entries) > MAX_ANCESTORS or parent == root
-                    or root not in parent.parents or parent.parent == root):
+        for parent in list(launch.parents)[:MAX_ANCESTORS]:
+            if parent == system_dir or not parent.is_relative_to(system_dir):
                 break
-            entries.append(parent)
-        folders = [entry.parent for entry in entries]
-        for index, entry in enumerate(entries):
-            directory = entry.parent
-            # A gamelist in this folder or any above it, up to the platform,
-            # may list the entry by its path relative to that gamelist.
-            for listing in folders[index:]:
-                rel = os.path.normpath(os.path.relpath(entry, listing)).casefold()
-                for art in self._gamelist(listing).get(rel, ()):
+            if len(parent.parts) >= len(library_root.parts) + game_depth:
+                entries.append(parent)
+        if len(parts) > game_depth:
+            game = library_root.joinpath(*parts[:game_depth])
+            if game not in entries:
+                entries.append(game)
+        folders = tuple(dict.fromkeys([entry.parent for entry in entries] + [system_dir]))
+        tested = set()
+        for entry in entries:
+            for listing in folders:
+                if entry == listing or not entry.is_relative_to(listing):
+                    continue
+                rel = os.path.normpath(str(entry.relative_to(listing))).casefold()
+                for art in self._gamelist(listing, roots).get(rel, ()):
                     yield listing / art
+        for entry in entries:
             stem = entry.stem if entry == launch else entry.name
-            if hit := self._named(directory / "images", f"{stem}-thumb"):
-                yield hit
-            if media_root is not None:
-                system = scrape_media.system_of(directory)
-                if hit := self._named(Path(media_root) / system / "covers", stem):
-                    yield hit
+            for folder in dict.fromkeys((entry.parent, system_dir)):
+                key = (folder, stem)
+                if key not in tested:
+                    tested.add(key)
+                    yield from self._named(folder / "images", f"{stem}-thumb", roots)
+        if media_root is not None:
+            for stem in dict.fromkeys(entry.stem if entry == launch else entry.name
+                                      for entry in entries):
+                yield from self._named(media_root / platform / "covers", stem, roots)
 
     def find(self, launch: Path, library_root: Path,
              media_root: Path | None = None) -> Path | None:
         """The first candidate that is a safe image file, or None."""
-        roots = self.resolved_roots(library_root, media_root)
-        for candidate in self.candidates(launch, library_root, media_root):
-            path = safe_image(candidate, roots)
-            if path is not None:
-                return path
+        try:
+            original_root = Path(library_root).absolute()
+            launch = Path(launch).absolute()
+            relative = launch.relative_to(original_root)
+            if not relative.parts or ".." in relative.parts:
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        library_root = self._resolved_root(original_root)
+        if library_root is None:
+            return None
+        launch = library_root / relative
+        roots = [library_root]
+        if media_root is not None:
+            media_root = self._resolved_root(Path(media_root))
+            if media_root is not None:
+                roots.append(media_root)
+        scope = tuple(roots)
+        for candidate in self.candidates(launch, library_root, media_root, scope):
+            located = _image_location(candidate, scope)
+            if located is None:
+                continue
+            checked = _read(located, MAX_IMAGE_BYTES, head_only=True)
+            if checked is not None and scrape_media.sniff_image(checked[0]):
+                return located[1]
         return None
 
 
 def _relative(value: str | None) -> str:
-    """A gamelist path as a normalised relative path, or "" when it is unusable."""
-    text = str(value or "").strip().replace("\\", "/")
-    if not text or "\x00" in text:
+    """A normalised gamelist path scoped to the directory holding the list."""
+    text = str(value or "").strip().replace(chr(92), "/")
+    path = PurePosixPath(text)
+    if (not path.parts or path.is_absolute() or PureWindowsPath(text).drive
+            or ".." in path.parts or any(":" in part or chr(0) in part for part in path.parts)):
         return ""
-    text = text.removeprefix("./")
-    return os.path.normpath(text) if text else ""
+    return str(Path(*path.parts))
 
 
-def safe_image(candidate: Path, roots: tuple[Path, ...]) -> Path | None:
-    """`candidate`, resolved, when it may be served as a cover; else None.
-
-    It must be a regular file inside one of `roots` (after following any
-    symlink), carry an image extension and be no larger than the cap.
-    """
-    try:
-        path = Path(candidate).resolve()
-        if not roots or not _within(path, roots):
-            return None
-        if path.suffix.lower() not in IMAGE_EXTENSIONS:
-            return None
-        if not path.is_file() or path.stat().st_size > MAX_IMAGE_BYTES:
-            return None
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return path
+def _image_location(candidate: Path, roots: tuple[Path, ...]) -> tuple[Path, Path] | None:
+    located = _location(candidate, roots)
+    if located is not None and located[1].suffix.lower() in IMAGE_EXTENSIONS:
+        return located
+    return None
 
 
 def read_image(path: Path, roots: tuple[Path, ...]) -> tuple[bytes, str] | None:
-    """The bytes and content type of a cover, re-checked at read time.
-
-    The final component is opened without following a symlink, where the
-    platform allows it, and the opened file itself is checked to be a regular
-    file under the size cap, so swapping it for a link after the check
-    cannot reach outside the roots. Returns None when the file is no longer
-    safe or its bytes are not an image, whatever its name says.
-    """
-    safe = safe_image(path, roots)
-    if safe is None:
+    """Read a verified cover from its pinned configured root."""
+    located = _image_location(path, roots)
+    checked = _read(located, MAX_IMAGE_BYTES) if located is not None else None
+    if checked is None:
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(safe, flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_IMAGE_BYTES:
-            return None
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            data = handle.read(MAX_IMAGE_BYTES + 1)
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    data, _ = checked
     ext = scrape_media.sniff_image(data[:16])
-    if not ext or len(data) > MAX_IMAGE_BYTES:
-        return None
-    return data, CONTENT_TYPES[ext]
+    return (data, CONTENT_TYPES[ext]) if ext else None
 
 
 # -- provider lookups ---------------------------------------------------------
@@ -381,8 +416,8 @@ class CoverLookup:
       quota until the next UTC day; the queue is cleared, nothing is
       remembered about those games, and their cards ask again later.
 
-    `flush` runs after every `flush_every` lookups and whenever the worker
-    stops, so answers reach disk in batches rather than one write each.
+    `flush()` is called every `FLUSH_EVERY` lookups and when the worker stops,
+    so the answers are written in batches rather than one save per game.
     """
 
     MAX_PENDING = 500
@@ -456,6 +491,26 @@ class CoverLookup:
             self._spent += 1
             return key, job
 
+    def _finish(self, outcome: str) -> None:
+        """Record one lookup's outcome: back off on anything but an answer."""
+        with self._lock:
+            self._running = ""
+            now = self._clock()
+            if outcome == QUOTA:
+                self._stop(_next_utc_midnight(now))
+            elif outcome == FAILED:
+                self._stop(now + self._backoff)
+            elif outcome == BUSY:
+                self._spent -= 1
+                self._stop(now + self.BUSY_WAIT)
+
+    def _flush_now(self) -> None:
+        if self._flush is not None:
+            try:
+                self._flush()
+            except Exception:  # a failed save is retried at the next flush
+                log.warning("could not save cover lookups", exc_info=True)
+
     def _run(self) -> None:
         done = 0
         try:
@@ -466,24 +521,14 @@ class CoverLookup:
                 except Exception:  # enhancement only: a failed lookup leaves the card blank
                     log.debug("cover lookup failed for %s", key, exc_info=True)
                     outcome = FAILED
-                with self._lock:
-                    self._running = ""
-                    now = self._clock()
-                    if outcome == QUOTA:
-                        self._stop(_next_utc_midnight(now))
-                    elif outcome == FAILED:
-                        self._stop(now + self._backoff)
-                    elif outcome == BUSY:
-                        self._spent -= 1
-                        self._stop(now + self.BUSY_WAIT)
-                if outcome == LOOKED_UP:
-                    done += 1
-                    if done % self.FLUSH_EVERY == 0:
-                        self._call_flush()
+                self._finish(outcome)
+                done += 1
+                if done % self.FLUSH_EVERY == 0:
+                    self._flush_now()
                 if self._pause:
                     time.sleep(self._pause)
         finally:
-            self._call_flush()
+            self._flush_now()
             with self._lock:
                 self._thread = None
                 # A request that arrived while this worker was finishing saw
@@ -492,14 +537,6 @@ class CoverLookup:
                     self._thread = threading.Thread(target=self._run,
                                                     name="romarr-cover-lookup", daemon=True)
                     self._thread.start()
-
-    def _call_flush(self) -> None:
-        if self._flush is None:
-            return
-        try:
-            self._flush()
-        except Exception:  # a failed save is retried at the next flush
-            log.warning("could not save cover lookups", exc_info=True)
 
     def wait(self, timeout: float = 5.0) -> bool:
         """Block until the worker has stopped (tests and shutdown); True when it did."""

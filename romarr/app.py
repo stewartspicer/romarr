@@ -2004,37 +2004,11 @@ class ROMarr:
         root = Path(backend._root)
         return root, scrape_media.media_root(cfg, root)
 
-    #: One provider call at a time across import identification and cover
-    #: lookups: ScreenScraper's free tier allows a single request in flight.
-    _PROVIDER_CALL_LOCK = threading.Lock()
-    #: Guards the lazily built cover index, lookup worker and key map.
-    _FOLDER_COVER_LOCK = threading.Lock()
-
     def _folder_cover_index(self) -> folder_covers.CoverIndex:
-        with self._FOLDER_COVER_LOCK:
-            index = getattr(self, "_folder_covers", None)
-            if index is None:
-                index = self._folder_covers = folder_covers.CoverIndex()
-            return index
-
-    def folder_cover_path(self, game) -> Path | None:
-        """The safe cover file on disk for a folder-library game, or None."""
-        roots = self._folder_cover_roots(game)
-        if roots is None:
-            return None
-        return self._folder_cover_index().find(Path(game.local_path), *roots)
-
-    @staticmethod
-    def _cover_identity_keys(game) -> tuple[str, ...]:
-        """The `game_meta` names a folder game's identity may be stored under.
-
-        A loose ROM is also known by its file stem, as imports and Scrape media
-        key it. A game folder's launch file is often generic (`default.xex`,
-        `EBOOT.BIN`) or a content id, so many games share its stem and only
-        the folder's title names this one.
-        """
-        stem = Path(game.local_path or game.file_name).stem
-        return (stem, game.name) if stem == game.name else (game.name,)
+        index = getattr(self, "_folder_covers", None)
+        if index is None:
+            index = self._folder_covers = folder_covers.CoverIndex()
+        return index
 
     def folder_cover_url(self, game) -> str:
         """A cover URL for a folder-library game, or "" when there is none.
@@ -2046,36 +2020,54 @@ class ROMarr:
         lookup. Failing that too, a background lookup is queued and "" is
         returned: the page never waits on a provider.
         """
-        if self._folder_cover_roots(game) is None:
+        roots = self._folder_cover_roots(game)
+        if roots is None:
             return ""
-        path = self.folder_cover_path(game)
+        path = self._folder_cover_index().find(Path(game.local_path), *roots)
         if path is not None:
             try:
-                version = int(path.stat().st_mtime)
+                version = path.stat().st_mtime_ns
             except OSError:
                 version = 0
-            return (f"/api/v1/library/cover?key={folder_covers.cover_key(game.id)}"
+            return (f"/api/v1/library/cover?key={self._game_cover_key(game)}"
                     f"&v={version}")
         slug = self._slug_of(game).casefold()
         for key in self._cover_identity_keys(game):
             identity = (self.store.game_meta(slug, key) or {}).get("identity") or {}
-            url = str(identity.get("cover_url") or "")
-            if url.startswith(("https://", "http://")):
+            if url := self._safe_cover_url(identity.get("cover_url")):
                 return url
         self._request_cover_lookup(game, slug)
         return ""
 
+    @staticmethod
+    def _cover_identity_keys(game) -> tuple[str, ...]:
+        """The `game_meta` names a folder game's identity may be stored under.
+
+        A loose ROM is also known by its file stem, as imports and Scrape media
+        key it. A game folder's launch file is often generic (`default.xex`,
+        `EBOOT.BIN`) or a content id, so many games share its stem -- and Scrape
+        media stores identities under it -- so only the folder's title names
+        this one.
+        """
+        stem = Path(game.local_path or game.file_name).stem
+        return (stem, game.name) if stem == game.name else (game.name,)
+
+    @staticmethod
+    def _safe_cover_url(value) -> str:
+        """A provider cover URL safe to render, or "" when it is not one."""
+        url = str(value or "")
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+                return ""
+        except ValueError:
+            return ""
+        # The library renders this URL in a quoted CSS background.
+        return quote(url, safe=":/?&=%#+@!$*,;-._~[]")
+
     #: How long a provider's "no cover" stands before the game is asked
     #: about again (a provider's catalogue grows; a renamed file is a new key).
     COVER_LOOKUP_RETRY = 14 * 86400
-
-    def _cover_lookup_worker(self) -> folder_covers.CoverLookup:
-        with self._FOLDER_COVER_LOCK:
-            worker = getattr(self, "_cover_lookups", None)
-            if worker is None:
-                worker = self._cover_lookups = folder_covers.CoverLookup(
-                    self._cover_lookup, flush=self._flush_cover_lookups)
-            return worker
 
     def _request_cover_lookup(self, game, slug: str) -> None:
         """Queue a background provider lookup for a folder game with no cover.
@@ -2107,15 +2099,30 @@ class ROMarr:
                        {"platform": slug, "name": game.name, "filename": filename,
                         "term": term, "keys": self._cover_identity_keys(game)})
 
-    def _cover_lookup(self, job: dict) -> str:
-        """Ask the metadata provider about one game; keep a real answer.
+    #: One provider call at a time across import identification and cover
+    #: lookups: ScreenScraper's free tier allows a single request in flight.
+    _PROVIDER_CALL_LOCK = threading.Lock()
+    #: Guards the lazily created cover lookup worker.
+    _COVER_WORKER_LOCK = threading.Lock()
 
-        A cover is stored into the game's identity (`merge_cover_identity`:
-        never over a cover already there, and only the cover when a title is).
-        "No cover" is remembered with the search term. A provider that failed
-        or ran out of quota says nothing about the game, so nothing is kept
-        and the worker backs off. While a Scrape media run is going it owns
-        the provider (and ScreenScraper's quota signal), so this waits.
+    def _cover_lookup_worker(self) -> folder_covers.CoverLookup:
+        with self._COVER_WORKER_LOCK:
+            worker = getattr(self, "_cover_lookups", None)
+            if worker is None:
+                worker = self._cover_lookups = folder_covers.CoverLookup(
+                    self._cover_lookup, flush=self._flush_cover_lookups)
+            return worker
+
+    def _cover_lookup(self, job: dict) -> str:
+        """Ask the metadata provider about one game; keep only a real answer.
+
+        A hit is stored as the game's identity under its title (what an import
+        or Scrape media would store), so the cover survives restarts and
+        Scrape media reuses it without a second lookup. A "no cover" answer
+        is remembered with the search term. A provider that failed or ran out
+        of quota says nothing about the game, so nothing is kept and the
+        worker backs off. While a Scrape media run is going it owns the
+        provider (and ScreenScraper's quota signal), so this waits.
         """
         run = getattr(self, "_scrape_run", None)
         if run is not None and run.state == "running":
@@ -2129,11 +2136,13 @@ class ROMarr:
             info, failures = metadata.identify_checked(filename=job["filename"],
                                                        platform=platform)
         if info.found and info.cover_url:
+            # Fill in only the cover where a title-only identity is stored,
+            # and never replace a cover an import stored meanwhile.
             self.store.merge_cover_identity(platform, job.get("keys") or (name,),
                                             _identity_row(info))
             return folder_covers.LOOKED_UP
         if failures:
-            return (folder_covers.QUOTA if "quota" in failures else folder_covers.FAILED)
+            return folder_covers.QUOTA if "quota" in failures else folder_covers.FAILED
         self.store.note_cover_miss(platform, name, time.time(), job.get("term", ""))
         return folder_covers.LOOKED_UP
 
@@ -2141,6 +2150,11 @@ class ROMarr:
         """Write batched misses, dropping ones old enough to be asked again."""
         self.store.prune_cover_misses(time.time() - self.COVER_LOOKUP_RETRY)
         self.store.save()
+
+    @staticmethod
+    def _game_cover_key(game) -> str:
+        library = ("id:" + game.library_id) if game.library_id else ("source:" + game.source)
+        return folder_covers.cover_key(game.id, library)
 
     def folder_cover(self, key: str) -> tuple[bytes, str] | None:
         """The image bytes and content type for a cover key, or None.
@@ -2153,23 +2167,28 @@ class ROMarr:
         if not re.fullmatch(r"[0-9a-f]{20}", key):
             return None
         games = self._library_cache[0] or ()
-        with self._FOLDER_COVER_LOCK:
+        with self._lock:
             cached = getattr(self, "_folder_cover_keys", None)
-            if cached is None or cached[0] is not games:
-                # Built once per library refresh; the lock makes the burst of
-                # image requests a fresh page sends wait for one build.
-                cached = (games, {folder_covers.cover_key(g.id): g for g in games
-                                  if getattr(g, "local_path", "")})
+        if cached is None or cached[0] is not games:
+            keys = {self._game_cover_key(g): g for g in games
+                    if getattr(g, "local_path", "")}
+            cached = (games, keys)
+            with self._lock:
                 self._folder_cover_keys = cached
         game = cached[1].get(key)
         roots = self._folder_cover_roots(game) if game is not None else None
         if roots is None:
             return None
-        index = self._folder_cover_index()
-        path = index.find(Path(game.local_path), *roots)
+        path = self._folder_cover_index().find(Path(game.local_path), *roots)
         if path is None:
             return None
-        return folder_covers.read_image(path, index.resolved_roots(*roots))
+        resolved = []
+        for root in roots:
+            try:
+                resolved.append(Path(root).resolve())
+            except (OSError, RuntimeError):
+                continue
+        return folder_covers.read_image(path, tuple(resolved))
 
     # -- configuration -----------------------------------------------------
 

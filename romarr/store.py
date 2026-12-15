@@ -206,6 +206,10 @@ class QueueItem:
     # from the later of this and `at`, so a torrent that sat in the queue
     # past the timeout still gets the whole timeout to start once it leaves.
     waited_at: str = ""
+    # The first negative liveness observation in a continuous collection stall.
+    collection_stall_since: float = 0.0
+    # A verified fresh add replaced the torrent instance this row once owned.
+    collection_ownership_superseded: bool = False
     # When this row finished importing, so finished rows can be cleared from
     # the queue after a set time (#548). Empty on rows imported before this
     # field existed; those age from `at`.
@@ -1241,6 +1245,23 @@ class Store:
             row.update({"identity": dict(identity), "game": row.get("game") or game,
                         "platform": row.get("platform") or platform})
             table[key] = row
+        self.save()
+
+    def cover_lookup_checked(self, platform: str, game: str) -> float:
+        """When a provider was last asked for this game's cover, or 0.
+
+        Kept apart from `game_meta`, which holds only what a provider found,
+        so a miss is remembered across restarts without inventing an identity.
+        """
+        with self._lock:
+            return float((self.settings.get("cover_lookups") or {})
+                         .get(self._meta_key(platform, game)) or 0)
+
+    def set_cover_lookup_checked(self, platform: str, game: str, when: float) -> None:
+        """Remember that a provider was asked for this game's cover at `when`."""
+        with self._lock:
+            table = self.settings.setdefault("cover_lookups", {})
+            table[self._meta_key(platform, game)] = round(float(when), 1)
         self.save()
 
     def game_meta(self, platform: str, game: str) -> dict:

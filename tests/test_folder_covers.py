@@ -326,10 +326,11 @@ def test_lookup_filename_drops_a_trailing_platform_name_only(name, file_name, pa
 def test_lookup_queue_is_bounded_and_deduplicated():
     gate = threading.Event()
     seen = []
-    worker = folder_covers.CoverLookup(lambda job: (gate.wait(2), seen.append(job["n"])),
+    started = threading.Event()
+    worker = folder_covers.CoverLookup(lambda job: (started.set(), gate.wait(10), seen.append(job["n"])),
                                        pause=0, max_pending=2)
     assert worker.request("a", {"n": "a"})
-    folder_covers.time.sleep(0.05)        # "a" is now running
+    assert started.wait(5)
     assert not worker.request("a", {"n": "a"})
     assert worker.request("b", {"n": "b"}) and worker.request("c", {"n": "c"})
     assert not worker.request("d", {"n": "d"})
@@ -549,16 +550,26 @@ def test_a_lookup_never_replaces_a_stored_cover(tmp_path):
 
 
 def test_misses_are_saved_in_one_batch_and_kept_out_of_settings(tmp_path, lib, monkeypatch):
-    # A real pause between lookups, so the page queues all five games first.
-    monkeypatch.setattr(folder_covers.CoverLookup, "PAUSE", 0.05)
     games = [folder_game(write(lib / "snes" / f"Unknown {n}.sfc")) for n in range(5)]
     service = make_service(tmp_path, lib, games)
     service.metadata = FakeMetadata({})
     saves = []
     real_save = service.store.save
-    monkeypatch.setattr(service.store, "save", lambda: (saves.append(1), real_save())[1])
-    service.library_view(limit=10)
+    def save(**kwargs):
+        if not kwargs.get("raise_on_error"):
+            saves.append(1)
+        return real_save(**kwargs)
+
+    monkeypatch.setattr(service.store, "save", save)
+    gate = threading.Event()
+    lookup = service._cover_lookup
+    monkeypatch.setattr(service, "_cover_lookup", lambda job: (gate.wait(10), lookup(job))[1])
+    try:
+        service.library_view(limit=10)
+    finally:
+        gate.set()
     assert service._cover_lookups.wait(5)
+    assert "_cover_budget" not in service.safe_settings()
     assert len(saves) == 1                       # one write for five misses
     assert len(service.store.settings["cover_lookups"]) == 5
     assert "cover_lookups" not in service.safe_settings()
@@ -572,3 +583,184 @@ def test_old_misses_are_pruned(tmp_path):
     store.settings["cover_lookups"]["snes/junk"] = "not a row"
     assert store.prune_cover_misses(5_000.0) == 2
     assert list(store.settings["cover_lookups"]) == ["snes/new"]
+
+
+# -- review follow-ups ---------------------------------------------------------
+
+def find_titled(root, launch, title):
+    """`find` as the service calls it, with the game's listed name."""
+    return folder_covers.CoverIndex().find(launch, root, root / "downloaded_media", title=title)
+
+
+def test_a_collection_folder_is_not_an_alias_for_its_games(lib):
+    # `snes/USA` holds two separate games; the library lists A and B, not USA.
+    a = write(lib / "snes" / "USA" / "A.sfc")
+    write(lib / "snes" / "USA" / "B.sfc")
+    write(lib / "snes" / "usa.png", PNG)
+    write(lib / "snes" / "gamelist.xml",
+          b"<gameList><game><path>./USA</path><image>./usa.png</image></game></gameList>")
+    own = write(lib / "snes" / "USA" / "images" / "A-thumb.png", PNG)
+    assert find_titled(lib, a, "A") == own.resolve()
+    b = lib / "snes" / "USA" / "B.sfc"
+    assert find_titled(lib, b, "B") is None
+
+
+def test_a_game_folder_is_still_matched_by_its_title(lib):
+    cue = write(lib / "psx" / "Some Game" / "Disc 1.cue")
+    art = write(lib / "psx" / "images" / "Some Game-thumb.png", PNG)
+    assert find_titled(lib, cue, "Some Game") == art.resolve()
+    deep = write(lib / "xbox360" / "Arcade/Content/Profile/Title/00007000/Header")
+    cover = write(lib / "downloaded_media/xbox360/covers/Arcade.png", PNG)
+    assert find_titled(lib, deep, "Arcade") == cover.resolve()
+
+
+def test_art_where_scrape_media_saved_it_is_found(lib):
+    # Scrape media names the ES-DE system after the ROM's own folder.
+    rom = write(lib / "snes" / "USA" / "Game.sfc")
+    write(lib / "snes" / "USA" / "Other.sfc")
+    art = write(lib / "downloaded_media" / "USA" / "covers" / "Game.png", PNG)
+    assert find_titled(lib, rom, "Game") == art.resolve()
+
+
+def test_an_exact_name_wins_over_a_case_folded_one():
+    listing = folder_covers._Folded()
+    listing.add("Game-thumb.png", "Game-thumb.png")
+    listing.add("game-thumb.png", "game-thumb.png")
+    assert listing.best("game-thumb.png") == "game-thumb.png"
+    assert listing.best("Game-thumb.png") == "Game-thumb.png"
+    assert listing.best("GAME-THUMB.PNG") == "Game-thumb.png"     # fallback: first seen
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a case-sensitive filesystem")
+def test_games_differing_only_in_case_keep_their_own_covers(lib):
+    upper = write(lib / "snes" / "Game.sfc")
+    if upper.with_name("game.sfc").exists():
+        pytest.skip("needs a case-sensitive filesystem")
+    lower = write(lib / "snes" / "game.sfc")
+    write(lib / "snes" / "a.png", PNG)
+    write(lib / "snes" / "b.png", JPG)
+    write(lib / "snes" / "gamelist.xml",
+          b"<gameList><game><path>./Game.sfc</path><image>./a.png</image></game>"
+          b"<game><path>./game.sfc</path><image>./b.png</image></game></gameList>")
+    assert find_titled(lib, upper, "Game").name == "a.png"
+    assert find_titled(lib, lower, "game").name == "b.png"
+
+
+@pytest.mark.parametrize(("platform", "kept"), [("linux", True), ("win32", False)])
+def test_a_colon_in_a_gamelist_path_is_refused_only_on_windows(monkeypatch, platform, kept):
+    monkeypatch.setattr(folder_covers.sys, "platform", platform)
+    assert bool(folder_covers._relative("./Zelda: Link.gba")) is kept
+    assert folder_covers._relative("C:/art.png") == ""
+    assert folder_covers._relative("../art.png") == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows file names cannot hold a colon")
+def test_a_rom_with_a_colon_in_its_name_gets_its_cover(lib):
+    rom = write(lib / "gba" / "Zelda: Link.gba")
+    art = write(lib / "gba" / "images" / "Zelda: Link-thumb.png", PNG)
+    assert find_titled(lib, rom, "Zelda: Link") == art.resolve()
+    listed = write(lib / "gba" / "Metroid: Fusion.gba")
+    front = write(lib / "gba" / "media" / "front.png", PNG)
+    write(lib / "gba" / "gamelist.xml",
+          b"<gameList><game><path>./Metroid: Fusion.gba</path>"
+          b"<image>./media/front.png</image></game></gameList>")
+    assert find_titled(lib, listed, "Metroid: Fusion") == front.resolve()
+
+
+def test_a_utf16_gamelist_cannot_slip_an_entity_past_the_guard(lib):
+    from romarr import scrape_media
+    xml = ('<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE g [<!ENTITY art "./a.png">]>'
+           '<gameList><game><path>./Game.sfc</path><image>&art;</image></game></gameList>')
+    raw = xml.encode("utf-16-le")
+    with pytest.raises(ValueError):
+        scrape_media.parse_gamelist(raw.decode("utf-8", errors="replace"))
+    rom = write(lib / "snes" / "Game.sfc")
+    write(lib / "snes" / "a.png", PNG)
+    write(lib / "snes" / "gamelist.xml", raw)
+    assert find_titled(lib, rom, "Game") is None
+
+
+def test_openapi_documents_the_cover_key_and_image_responses():
+    from romarr import openapi
+    op = openapi.spec()["paths"]["/api/v1/library/cover"]["get"]
+    key = next(p for p in op["parameters"] if p["name"] == "key")
+    assert key["in"] == "query" and key["required"] is True
+    assert set(op["responses"]["200"]["content"]) == {"image/png", "image/jpeg", "image/gif",
+                                                      "image/webp"}
+    assert "404" in op["responses"]
+
+
+def test_the_shared_cover_index_is_created_once(tmp_path, lib):
+    service = make_service(tmp_path, lib, [])
+    barrier = threading.Barrier(8)
+    seen = []
+
+    def grab():
+        barrier.wait()
+        seen.append(service._folder_cover_index())
+
+    threads = [threading.Thread(target=grab) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len({id(index) for index in seen}) == 1
+
+
+@pytest.mark.parametrize(("extra", "accepted"), [(0, True), (1, False)])
+def test_cover_size_boundary(lib, extra, accepted):
+    art = write(lib / "snes/images/Game-thumb.png", PNG)
+    with art.open("r+b") as image:
+        image.truncate(folder_covers.MAX_IMAGE_BYTES + extra)
+    result = folder_covers.read_image(art, (lib.resolve(),))
+    assert (result is not None) is accepted
+    if accepted:
+        assert len(result[0]) == folder_covers.MAX_IMAGE_BYTES
+
+
+def test_old_manual_import_cover_follows_exact_destination(tmp_path, lib):
+    from romarr.store import Event
+    renamed = write(lib / "snes/Chrono Trigger (USA).sfc")
+    unrelated = write(lib / "snes/Another.sfc")
+    service = make_service(tmp_path, lib, [folder_game(renamed), folder_game(unrelated)])
+    service.store.set_game_identity("snes", "Chrono", {
+        "title": "Chrono Trigger", "cover_url": "https://covers.example/chrono.png",
+    })
+    service.store.record(Event(kind="imported", platform="snes", game="Chrono",
+                               detail=f"manual import (verified): {renamed} (copy) "))
+    assert service.folder_cover_url(folder_game(renamed)) == "https://covers.example/chrono.png"
+    assert service.folder_cover_url(folder_game(unrelated)) == ""
+
+
+def test_cover_budget_survives_restart(tmp_path, lib, monkeypatch):
+    monkeypatch.setattr(folder_covers.CoverLookup, "DAILY_BUDGET", 1)
+    for n in range(2):
+        game = xbox_game(lib, f"Game {n}", f"Game {n}.iso")
+        service = make_service(tmp_path, lib, [game])
+        service.metadata = FakeMetadata({})
+        service.library_view(limit=10)
+        assert service._cover_lookups.wait(5)
+        assert len(service.metadata.asked) == 1 - n
+        service.close()
+
+
+def test_cover_shutdown_cancels_queued_and_flushes():
+    seen, saves = [], []
+    started, release = threading.Event(), threading.Event()
+
+    def lookup(job):
+        started.set()
+        release.wait(10)
+        seen.append(job)
+        return folder_covers.LOOKED_UP
+
+    worker = folder_covers.CoverLookup(lookup, pause=60, flush=lambda: saves.append(1))
+    try:
+        assert worker.request("a", {"n": 1}) and started.wait(5)
+        assert worker.request("b", {"n": 2})
+        worker.close(timeout=0)
+        assert not worker.request("c", {})
+    finally:
+        release.set()
+    worker.close()
+    assert worker.wait(1) and seen == [{"n": 1}] and saves == [1]

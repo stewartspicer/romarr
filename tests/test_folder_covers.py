@@ -273,6 +273,7 @@ def test_missing_cover_is_looked_up_once_and_stored_durably(tmp_path, lib):
     assert second == {"Sonic the Hedgehog": "https://img/sonic.jpg",
                       "Forza Horizon 2 - Xbox 360 (2014)": "https://img/forza.jpg",
                       "Nobody Knows": ""}
+    assert service.store.game_meta("xbox360", "default") == {}   # no launch-file key
     asked = [term for term, _ in service.metadata.asked]
     assert sorted(asked) == ["Forza Horizon 2", "Nobody Knows", "Sonic the Hedgehog"]
 

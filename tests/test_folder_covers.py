@@ -294,3 +294,44 @@ def test_art_on_disk_wins_and_skips_the_provider(tmp_path, lib):
     [row] = service.library_view(limit=10)["items"]
     assert row["cover"].startswith("/api/v1/library/cover?key=")
     assert service.metadata.asked == []
+
+
+def test_a_miss_is_asked_again_when_the_search_term_changes(tmp_path, lib, monkeypatch):
+    rom = write(lib / "xbox360" / "complex-rabbids.invasion.iso")
+    game = Game(str(rom), "complex-rabbids.invasion", platform="xbox360", source="Folder",
+                library_id="folder", file_name=rom.name, local_path=str(rom))
+    service = make_service(tmp_path, lib, [game])
+    service.metadata = FakeMetadata({"Rabbids Invasion": "https://img/rabbids.jpg"})
+    service.library_view(limit=10)
+    assert service._cover_lookups.wait(5)
+    assert [t for t, _ in service.metadata.asked] == ["complex-rabbids invasion"]
+    assert service.store.cover_lookup("xbox360", game.name)["term"] == "complex-rabbids invasion"
+
+    # Same term: the miss stands, nobody is asked.
+    [row] = service.library_view(limit=10)["items"]
+    assert row["cover"] == "" and service._cover_lookups.wait(5)
+    assert len(service.metadata.asked) == 1
+
+    # Better title cleaning (as a later identification fix would bring) gives
+    # a new term, so the game is asked again at once and found.
+    import romarr.app as app_module
+    from romarr import metadata
+    monkeypatch.setattr(app_module, "metadata_lookup_key",
+                        lambda v, f: ("Rabbids Invasion", "filename"))
+    monkeypatch.setattr(metadata, "clean_title", lambda name: "Rabbids Invasion")
+    service.library_view(limit=10)
+    assert service._cover_lookups.wait(5)
+    [row] = service.library_view(limit=10)["items"]
+    assert row["cover"] == "https://img/rabbids.jpg"
+
+
+def test_an_older_numeric_record_is_retried_once(tmp_path, lib):
+    rom = write(lib / "xbox360" / "Unknown.iso")
+    service = make_service(tmp_path, lib, [folder_game(rom, "Unknown")])
+    service.store.settings["cover_lookups"] = {"snes/unknown": 1797353143.7}
+    assert service.store.cover_lookup("snes", "Unknown") == {"checked": 1797353143.7, "term": ""}
+    service.metadata = FakeMetadata({})
+    service.library_view(limit=10)
+    assert service._cover_lookups.wait(5)
+    assert service.metadata.asked == [("Unknown", "snes")]
+    assert service.store.cover_lookup("snes", "Unknown")["term"] == "Unknown"

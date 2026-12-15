@@ -141,7 +141,7 @@ from .metadata import (Metadata, calendar as metadata_calendar,
                        igdb_catalog_config, igdb_catalog_platforms, igdb_catalog_search)
 from .metadata import discover as metadata_discover
 from .metadata import browse_platform as metadata_browse_platform
-from .metadata import rawg_platforms
+from .metadata import lookup_key as metadata_lookup_key, rawg_platforms
 from .openapi import spec as openapi_spec
 from .ops import (LogRing, RateLimiter, make_backup, read_backup,
                   render_metrics, to_csv)
@@ -2054,18 +2054,24 @@ class ROMarr:
         """Queue a background provider lookup for a folder game with no cover.
 
         Skipped with no identifying provider, and for a game asked about
-        within `COVER_LOOKUP_RETRY`. The answer is stored by `_cover_lookup`
+        within `COVER_LOOKUP_RETRY` with the same search term. The answer is stored by `_cover_lookup`
         and shows on the next page load.
         """
         with self._metadata_lock:
             metadata = self.metadata
         if metadata is None or not metadata.can_identify():
             return
-        if self.store.cover_lookup_checked(slug, game.name) > time.time() - self.COVER_LOOKUP_RETRY:
-            return
         filename = folder_covers.lookup_filename(game.name, game.file_name,
                                                  game.local_path, slug)
-        if not filename:
+        term = metadata_lookup_key(None, filename)[0] if filename else ""
+        if not term:
+            return
+        # A miss stands for COVER_LOOKUP_RETRY only while the search term is
+        # the same: when title cleaning improves, the game is asked again at
+        # once rather than a fortnight later.
+        last = self.store.cover_lookup(slug, game.name)
+        if (last.get("term") == term
+                and float(last.get("checked") or 0) > time.time() - self.COVER_LOOKUP_RETRY):
             return
         with self._lock:
             worker = getattr(self, "_cover_lookups", None)
@@ -2077,6 +2083,7 @@ class ROMarr:
         stem = Path(game.local_path).stem
         worker.request(f"{slug}/{game.name.casefold()}",
                        {"platform": slug, "name": game.name, "filename": filename,
+                        "term": term,
                         "stem": stem if stem == game.name else game.name})
 
     def _cover_lookup(self, job: dict) -> None:
@@ -2098,7 +2105,7 @@ class ROMarr:
             for key in dict.fromkeys((job.get("stem") or name, name)):
                 if not self._stored_identity(platform, key):
                     self.store.set_game_identity(platform, key, identity)
-        self.store.set_cover_lookup_checked(platform, name, time.time())
+        self.store.set_cover_lookup(platform, name, time.time(), job.get("term", ""))
 
     def folder_cover(self, key: str) -> tuple[bytes, str] | None:
         """The image bytes and content type for a cover key, or None.
